@@ -1,0 +1,275 @@
+pipeline {
+    agent any
+
+    environment {
+        // Docker Registry
+        DOCKER_REGISTRY = credentials('docker-registry-url')
+        DOCKER_CREDENTIALS = credentials('docker-hub-credentials')
+
+        // Image information
+        IMAGE_NAME = 'backend'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(7)}"
+        FULL_IMAGE_NAME = "${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+        // Environment based on branch
+        DEPLOY_ENV = "${env.GIT_BRANCH == 'main' ? 'prod' : 'dev'}"
+
+        // Slack/Email notifications
+        SLACK_CHANNEL = '#deployments'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "Checking out branch: ${env.GIT_BRANCH}"
+                    checkout scm
+                }
+            }
+        }
+
+        stage('Environment Setup') {
+            steps {
+                script {
+                    echo "Setting up environment for: ${DEPLOY_ENV}"
+
+                    // Load environment-specific variables
+                    if (DEPLOY_ENV == 'prod') {
+                        withCredentials([file(credentialsId: 'prod-env-file', variable: 'ENV_FILE')]) {
+                            sh 'cp $ENV_FILE .env.prod'
+                        }
+                    } else {
+                        withCredentials([file(credentialsId: 'dev-env-file', variable: 'ENV_FILE')]) {
+                            sh 'cp $ENV_FILE .env.dev'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    echo "Building backend application..."
+                    dir('backend') {
+                        sh '''
+                            chmod +x gradlew
+                            ./gradlew clean build -x test --no-daemon
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Test') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            dir('backend') {
+                                sh './gradlew test --no-daemon'
+                            }
+                        }
+                    }
+                }
+
+                stage('Integration Tests') {
+                    steps {
+                        script {
+                            dir('backend') {
+                                sh './gradlew integrationTest --no-daemon || true'
+                            }
+                        }
+                    }
+                }
+
+                stage('Code Quality') {
+                    steps {
+                        script {
+                            echo "Running SonarQube analysis..."
+                            dir('backend') {
+                                sh './gradlew sonarqube --no-daemon || true'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                script {
+                    echo "Running security vulnerability scan..."
+                    sh '''
+                        # Dependency check
+                        ./gradlew dependencyCheckAnalyze || true
+
+                        # OWASP dependency check
+                        echo "Checking for known vulnerabilities..."
+                    '''
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo "Building Docker image: ${FULL_IMAGE_NAME}"
+
+                    if (DEPLOY_ENV == 'prod') {
+                        sh """
+                            docker build -f docker/backend/Dockerfile.prod \
+                                -t ${FULL_IMAGE_NAME} \
+                                -t ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest \
+                                .
+                        """
+                    } else {
+                        sh """
+                            docker build -f docker/backend/Dockerfile.dev \
+                                -t ${FULL_IMAGE_NAME} \
+                                .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                script {
+                    echo "Pushing image to registry..."
+
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", 'docker-hub-credentials') {
+                        sh "docker push ${FULL_IMAGE_NAME}"
+
+                        if (DEPLOY_ENV == 'prod') {
+                            sh "docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Development') {
+            when {
+                branch 'develop'
+            }
+            steps {
+                script {
+                    echo "Deploying to DEV environment..."
+
+                    sshagent(['dev-server-ssh-key']) {
+                        sh '''
+                            ssh -o StrictHostKeyChecking=no ubuntu@dev-server << EOF
+                                cd /opt/app
+                                export IMAGE_TAG=${IMAGE_TAG}
+                                docker-compose -f docker-compose.dev.yml pull backend
+                                docker-compose -f docker-compose.dev.yml up -d backend
+                                docker-compose -f docker-compose.dev.yml logs -f --tail=100 backend &
+
+                                # Wait for health check
+                                sleep 30
+                                curl -f http://localhost:8080/actuator/health || exit 1
+                            EOF
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    // Manual approval for production
+                    input message: 'Deploy to Production?', ok: 'Deploy'
+
+                    echo "Deploying to PROD environment (Blue-Green)..."
+
+                    sshagent(['prod-server-ssh-key']) {
+                        sh '''
+                            ssh -o StrictHostKeyChecking=no ubuntu@prod-server << 'ENDSSH'
+                                cd /opt/app
+                                export IMAGE_TAG=${IMAGE_TAG}
+
+                                # Run Blue-Green deployment script
+                                bash scripts/deploy/blue-green-deploy.sh backend
+                            ENDSSH
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Running smoke tests on production..."
+
+                    sh '''
+                        # Health check
+                        curl -f https://api.yourdomain.com/actuator/health
+
+                        # Basic API tests
+                        curl -f https://api.yourdomain.com/api/v1/status
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo "Build and deployment successful!"
+
+                // Slack notification
+                slackSend(
+                    channel: SLACK_CHANNEL,
+                    color: 'good',
+                    message: "✅ Backend deployment successful\nBranch: ${env.GIT_BRANCH}\nCommit: ${env.GIT_COMMIT.take(7)}\nEnvironment: ${DEPLOY_ENV}"
+                )
+            }
+        }
+
+        failure {
+            script {
+                echo "Build or deployment failed!"
+
+                slackSend(
+                    channel: SLACK_CHANNEL,
+                    color: 'danger',
+                    message: "❌ Backend deployment failed\nBranch: ${env.GIT_BRANCH}\nCommit: ${env.GIT_COMMIT.take(7)}\nEnvironment: ${DEPLOY_ENV}\nBuild URL: ${env.BUILD_URL}"
+                )
+            }
+        }
+
+        always {
+            script {
+                // Clean up
+                sh 'docker system prune -f'
+
+                // Archive test results
+                junit '**/build/test-results/**/*.xml' allowEmptyResults: true
+
+                // Publish test coverage
+                publishHTML([
+                    reportDir: 'backend/build/reports/tests/test',
+                    reportFiles: 'index.html',
+                    reportName: 'Test Report'
+                ])
+            }
+        }
+    }
+}

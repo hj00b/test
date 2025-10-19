@@ -1,0 +1,311 @@
+pipeline {
+    agent any
+
+    environment {
+        // Docker Registry
+        DOCKER_REGISTRY = credentials('docker-registry-url')
+        DOCKER_CREDENTIALS = credentials('docker-hub-credentials')
+
+        // Image information
+        IMAGE_NAME = 'frontend'
+        IMAGE_TAG = "${env.GIT_COMMIT.take(7)}"
+        FULL_IMAGE_NAME = "${DOCKER_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+
+        // Environment
+        DEPLOY_ENV = "${env.GIT_BRANCH == 'main' ? 'prod' : 'dev'}"
+
+        // Node version
+        NODE_VERSION = '18'
+
+        // Slack notifications
+        SLACK_CHANNEL = '#deployments'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timestamps()
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "Checking out branch: ${env.GIT_BRANCH}"
+                    checkout scm
+                }
+            }
+        }
+
+        stage('Environment Setup') {
+            steps {
+                script {
+                    echo "Setting up Node.js ${NODE_VERSION}..."
+
+                    // Install dependencies
+                    dir('frontend') {
+                        sh '''
+                            node --version
+                            npm --version
+                            npm ci --prefer-offline --no-audit
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Lint') {
+            steps {
+                script {
+                    echo "Running ESLint..."
+                    dir('frontend') {
+                        sh 'npm run lint || true'
+                    }
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    echo "Building React application..."
+                    dir('frontend') {
+                        if (DEPLOY_ENV == 'prod') {
+                            withCredentials([file(credentialsId: 'prod-frontend-env', variable: 'ENV_FILE')]) {
+                                sh 'cp $ENV_FILE .env.production'
+                            }
+                            sh 'npm run build'
+                        } else {
+                            withCredentials([file(credentialsId: 'dev-frontend-env', variable: 'ENV_FILE')]) {
+                                sh 'cp $ENV_FILE .env.development'
+                            }
+                            sh 'npm run build'
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Test') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            dir('frontend') {
+                                sh 'npm run test -- --coverage --watchAll=false'
+                            }
+                        }
+                    }
+                }
+
+                stage('E2E Tests') {
+                    steps {
+                        script {
+                            echo "Running Cypress E2E tests..."
+                            dir('frontend') {
+                                sh 'npm run test:e2e || true'
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                script {
+                    echo "Running npm audit..."
+                    dir('frontend') {
+                        sh '''
+                            npm audit --audit-level=moderate || true
+
+                            # Optional: Use Snyk for advanced security scanning
+                            # snyk test || true
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                script {
+                    echo "Building Docker image: ${FULL_IMAGE_NAME}"
+
+                    if (DEPLOY_ENV == 'prod') {
+                        sh """
+                            docker build -f docker/frontend/Dockerfile.prod \
+                                -t ${FULL_IMAGE_NAME} \
+                                -t ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest \
+                                .
+                        """
+                    } else {
+                        sh """
+                            docker build -f docker/frontend/Dockerfile.dev \
+                                -t ${FULL_IMAGE_NAME} \
+                                .
+                        """
+                    }
+                }
+            }
+        }
+
+        stage('Image Scan') {
+            steps {
+                script {
+                    echo "Scanning Docker image for vulnerabilities..."
+                    sh """
+                        # Using Trivy for image scanning
+                        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+                            aquasec/trivy image --severity HIGH,CRITICAL ${FULL_IMAGE_NAME} || true
+                    """
+                }
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                script {
+                    echo "Pushing image to registry..."
+
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", 'docker-hub-credentials') {
+                        sh "docker push ${FULL_IMAGE_NAME}"
+
+                        if (DEPLOY_ENV == 'prod') {
+                            sh "docker push ${DOCKER_REGISTRY}/${IMAGE_NAME}:latest"
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Development') {
+            when {
+                branch 'develop'
+            }
+            steps {
+                script {
+                    echo "Deploying to DEV environment..."
+
+                    sshagent(['dev-server-ssh-key']) {
+                        sh '''
+                            ssh -o StrictHostKeyChecking=no ubuntu@dev-server << EOF
+                                cd /opt/app
+                                export IMAGE_TAG=${IMAGE_TAG}
+                                docker-compose -f docker-compose.dev.yml pull frontend
+                                docker-compose -f docker-compose.dev.yml up -d frontend
+
+                                # Wait for container to be ready
+                                sleep 20
+                                curl -f http://localhost:3000/health || exit 1
+                            EOF
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Production') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    // Manual approval
+                    input message: 'Deploy Frontend to Production?', ok: 'Deploy'
+
+                    echo "Deploying to PROD environment (Blue-Green)..."
+
+                    sshagent(['prod-server-ssh-key']) {
+                        sh '''
+                            ssh -o StrictHostKeyChecking=no ubuntu@prod-server << 'ENDSSH'
+                                cd /opt/app
+                                export IMAGE_TAG=${IMAGE_TAG}
+
+                                # Run Blue-Green deployment
+                                bash scripts/deploy/blue-green-deploy.sh frontend
+                            ENDSSH
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Tests') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Running smoke tests on production..."
+
+                    sh '''
+                        # Check if website is accessible
+                        curl -f https://yourdomain.com/
+
+                        # Check specific pages
+                        curl -f https://yourdomain.com/health
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to S3/CloudFront') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "Optionally deploy static assets to S3 + CloudFront..."
+
+                    dir('frontend/build') {
+                        sh '''
+                            # aws s3 sync . s3://your-bucket-name --delete
+                            # aws cloudfront create-invalidation --distribution-id YOUR_DIST_ID --paths "/*"
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo "Frontend build and deployment successful!"
+
+                slackSend(
+                    channel: SLACK_CHANNEL,
+                    color: 'good',
+                    message: "✅ Frontend deployment successful\nBranch: ${env.GIT_BRANCH}\nCommit: ${env.GIT_COMMIT.take(7)}\nEnvironment: ${DEPLOY_ENV}"
+                )
+            }
+        }
+
+        failure {
+            script {
+                echo "Frontend build or deployment failed!"
+
+                slackSend(
+                    channel: SLACK_CHANNEL,
+                    color: 'danger',
+                    message: "❌ Frontend deployment failed\nBranch: ${env.GIT_BRANCH}\nCommit: ${env.GIT_COMMIT.take(7)}\nEnvironment: ${DEPLOY_ENV}\nBuild URL: ${env.BUILD_URL}"
+                )
+            }
+        }
+
+        always {
+            script {
+                // Clean up
+                sh 'docker system prune -f'
+
+                // Publish test coverage
+                publishHTML([
+                    reportDir: 'frontend/coverage/lcov-report',
+                    reportFiles: 'index.html',
+                    reportName: 'Coverage Report'
+                ])
+            }
+        }
+    }
+}
